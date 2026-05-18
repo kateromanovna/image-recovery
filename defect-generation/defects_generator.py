@@ -64,7 +64,9 @@ class DefectConfig:
     # Цвета — приглушённые, "земляные": реальные пятна от влаги/химии/плесени
     # не бывают насыщенными, они блёклые и полупрозрачные.
     blots_count_range: tuple[int, int] = (1, 4)
-    blot_radius_range: tuple[int, int] = (6, 28)
+    # Минимальный радиус подняли с 6 до 10: совсем мелкие пятна детектор
+    # почти не вытягивает, да и реальные следы от влаги обычно заметные.
+    blot_radius_range: tuple[int, int] = (10, 32)
     blot_color_choices: tuple = (
         (150, 120, 90),   # тускло-коричневое (влага)
         (165, 140, 110),  # серо-бежевое
@@ -74,6 +76,13 @@ class DefectConfig:
         (145, 130, 120),  # розовато-серое (деградация красителя)
     )
     blot_irregular_prob: float = 0.5   # доля пятен неправильной "блуждающей" формы
+    # Непрозрачность пятна (доля цвета пятна в смеси с фоном).
+    # Подняли до (0.55, 0.85): на пёстром фоне (толпа, песок) даже
+    # умеренно-прозрачные пятна сливаются, и детектор их пропускает.
+    # Текущий диапазон делает пятна уверенно заметными, оставаясь
+    # реалистично-полупрозрачными (краситель пятна не кроет фон полностью).
+    blot_alpha_range: tuple[float, float] = (0.55, 0.85)
+
 
     # Параметры пыли.
     # Пыль теперь основной "мелкий" дефект (импульсный шум убран).
@@ -223,7 +232,7 @@ class DefectGenerator:
             color = np.array(self._py_rng.choice(self.cfg.blot_color_choices),
                              dtype=np.float32)
             # Пятна полупрозрачные и блёклые — реальные пятна не "красят" сильно
-            max_alpha = self.rng.uniform(0.30, 0.65)
+            max_alpha = self.rng.uniform(*self.cfg.blot_alpha_range)
 
             if self.rng.random() < self.cfg.blot_irregular_prob:
                 alpha_full = self._blot_shape_walking(H, W, cx, cy, r)
@@ -238,15 +247,21 @@ class DefectGenerator:
             alpha_pil = alpha_pil.filter(
                 ImageFilter.GaussianBlur(self.rng.uniform(2.0, 4.5))
             )
-            alpha_full = np.array(alpha_pil, dtype=np.float32) / 255.0
-            alpha_full = alpha_full * max_alpha
+            # shape_norm — форма пятна в [0,1] ДО домножения на непрозрачность.
+            # Маску строим именно по ней: иначе при низком max_alpha порог
+            # отсекал бы края реально изменённого пятна, и GT-маска
+            # оказывалась бы меньше самого дефекта.
+            shape_norm = np.array(alpha_pil, dtype=np.float32) / 255.0
+            alpha_full = shape_norm * max_alpha
 
             # Накладываем цвет
             a = alpha_full[..., None]
             result = result * (1 - a) + color * a
 
-            # Маска: пиксель повреждён, если альфа выше порога
-            mask = np.maximum(mask, (alpha_full > 0.10).astype(np.uint8) * 255)
+            # Маска: пиксель повреждён там, где форма пятна заметна.
+            # Порог по форме (не по финальной альфе) — захватывает всё пятно,
+            # включая полупрозрачные края.
+            mask = np.maximum(mask, (shape_norm > 0.15).astype(np.uint8) * 255)
 
         return np.clip(result, 0, 255).astype(np.uint8), mask
 
