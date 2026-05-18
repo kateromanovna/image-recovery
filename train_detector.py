@@ -153,11 +153,23 @@ def dice_loss(logits: torch.Tensor, target: torch.Tensor,
 
 
 class DiceBCELoss(nn.Module):
-    """Комбинированная функция потерь: Dice + BCE."""
+    """
+    Комбинированная функция потерь: Dice + BCE.
 
-    def __init__(self, bce_weight: float = 1.0, dice_weight: float = 1.0):
+    Параметр pos_weight передаётся в BCE и задаёт вес положительного
+    класса (пиксели-дефекты). При pos_weight > 1 сеть сильнее штрафуется
+    за ПРОПУСК дефекта (ложноотрицательные предсказания), чем за ложное
+    срабатывание. Это смещает баланс в сторону полноты (recall) и помогает
+    находить малозаметные дефекты — например, низкоконтрастные пятна,
+    которые сеть с pos_weight=1 склонна пропускать.
+    """
+
+    def __init__(self, bce_weight: float = 1.0, dice_weight: float = 1.0,
+                 pos_weight: float = 1.0):
         super().__init__()
-        self.bce = nn.BCEWithLogitsLoss()
+        # pos_weight в BCEWithLogitsLoss ожидается тензором
+        pw = torch.tensor([pos_weight]) if pos_weight != 1.0 else None
+        self.bce = nn.BCEWithLogitsLoss(pos_weight=pw)
         self.bce_weight = bce_weight
         self.dice_weight = dice_weight
 
@@ -257,6 +269,11 @@ def main():
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--pos_weight", type=float, default=3.0,
+                        help="Вес класса дефектов в BCE. >1 усиливает поиск "
+                             "малозаметных дефектов (recall) ценой роста "
+                             "ложных срабатываний. 1.0 = без взвешивания. "
+                             "3.0 подобрано для уверенного поиска пятен.")
     parser.add_argument("--num_workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
@@ -285,7 +302,9 @@ def main():
         model = build_detector("scratch")
     model = model.to(device)
 
-    criterion = DiceBCELoss(bce_weight=1.0, dice_weight=1.0)
+    criterion = DiceBCELoss(
+        bce_weight=1.0, dice_weight=1.0, pos_weight=args.pos_weight,
+    ).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     # Снижаем lr, когда val IoU перестаёт расти
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
