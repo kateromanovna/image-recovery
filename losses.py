@@ -1,19 +1,24 @@
 """
 Составная функция потерь для обучения реставратора (Liu et al., 2018).
 
-Полная потеря складывается из шести слагаемых:
+Полная потеря складывается из слагаемых:
 
     L_valid       — L1-ошибка ВНЕ дыр (не портить целые пиксели)
     L_hole        — L1-ошибка ВНУТРИ дыр (восстановить повреждённое)
     L_perceptual  — разница «глубоких признаков» VGG (визуальное сходство)
     L_style       — разница матриц Грама признаков VGG (текстура/стиль)
     L_tv          — total variation на стыке дыры (гладкость границ)
+    L_gradient    — L1 между градиентами композита и эталона: требует
+                    совпадения краёв/текстуры, борется с замыливанием
+                    крупных дыр (пятен), которое даёт L1-усреднение
 
 Итог:
     L = w_valid·L_valid + w_hole·L_hole + w_perc·L_perceptual
-        + w_style·L_style + w_tv·L_tv
+        + w_style·L_style + w_tv·L_tv + w_grad·L_gradient
 
-Веса по умолчанию взяты из оригинальной статьи Liu et al.
+Базовые веса взяты из статьи Liu et al., но скорректированы под наш
+сценарий: TV снижен (0.1 -> 0.01) и perceptual повышен (0.05 -> 0.1),
+добавлен градиентный член — всё ради резкости восстановленных пятен.
 Perceptual и style считаются и для предсказания, и для «композита»
 (предсказание в дырах + оригинал вне дыр) — как в оригинале.
 
@@ -93,6 +98,24 @@ def total_variation_loss(x: torch.Tensor) -> torch.Tensor:
     return tv_h + tv_w
 
 
+def gradient_matching_loss(pred: torch.Tensor,
+                           target: torch.Tensor) -> torch.Tensor:
+    """
+    L1 между ГРАДИЕНТАМИ изображений (конечные разности по x и y).
+
+    В отличие от TV (которая просто штрафует любые перепады и потому
+    сглаживает), этот член требует, чтобы перепады в восстановлении
+    СОВПАДАЛИ с перепадами эталона. Тем самым он награждает наличие тех
+    же краёв и текстуры, что и в оригинале, и противодействует
+    «переусреднению» L1-потери — главной причине замыливания крупных дыр.
+    """
+    pred_dx = pred[:, :, :, 1:] - pred[:, :, :, :-1]
+    pred_dy = pred[:, :, 1:, :] - pred[:, :, :-1, :]
+    tgt_dx = target[:, :, :, 1:] - target[:, :, :, :-1]
+    tgt_dy = target[:, :, 1:, :] - target[:, :, :-1, :]
+    return (pred_dx - tgt_dx).abs().mean() + (pred_dy - tgt_dy).abs().mean()
+
+
 class InpaintingLoss(nn.Module):
     """
     Полная составная функция потерь реставратора.
@@ -101,12 +124,13 @@ class InpaintingLoss(nn.Module):
     """
 
     def __init__(
-        self,
-        w_valid: float = 1.0,
-        w_hole: float = 6.0,
-        w_perceptual: float = 0.05,
-        w_style: float = 120.0,
-        w_tv: float = 0.1,
+            self,
+            w_valid: float = 1.0,
+            w_hole: float = 6.0,
+            w_perceptual: float = 0.1,    # было 0.05 — усиливаем толчок к текстуре
+            w_style: float = 120.0,
+            w_tv: float = 0.01,           # было 0.1 — снимаем основной приказ "сглаживай"
+            w_gradient: float = 0.5,      # новый член: совпадение краёв против мыла
     ):
         super().__init__()
         self.vgg = VGGFeatures()
@@ -115,13 +139,14 @@ class InpaintingLoss(nn.Module):
         self.w_perceptual = w_perceptual
         self.w_style = w_style
         self.w_tv = w_tv
+        self.w_gradient = w_gradient
         self.l1 = nn.L1Loss()
 
     def forward(
-        self,
-        pred: torch.Tensor,    # (B,3,H,W) — выход сети
-        target: torch.Tensor,  # (B,3,H,W) — эталон (чистое изображение)
-        mask: torch.Tensor,    # (B,1,H,W) — маска валидности (1=цел, 0=дыра)
+            self,
+            pred: torch.Tensor,    # (B,3,H,W) — выход сети
+            target: torch.Tensor,  # (B,3,H,W) — эталон (чистое изображение)
+            mask: torch.Tensor,    # (B,1,H,W) — маска валидности (1=цел, 0=дыра)
     ) -> tuple[torch.Tensor, dict]:
         """
         Возвращает (полная потеря, словарь со значениями слагаемых).
@@ -156,13 +181,19 @@ class InpaintingLoss(nn.Module):
         # --- Total variation на композите ---
         loss_tv = total_variation_loss(comp)
 
+        # --- Градиентная потеря: совпадение краёв композита и эталона ---
+        # Считается на композите (то, что увидит пользователь). Толкает
+        # сеть воспроизводить настоящие перепады/текстуру вместо мыла.
+        loss_grad = gradient_matching_loss(comp, target)
+
         # --- Суммарная потеря ---
         total = (
-            self.w_valid * loss_valid
-            + self.w_hole * loss_hole
-            + self.w_perceptual * loss_perc
-            + self.w_style * loss_style
-            + self.w_tv * loss_tv
+                self.w_valid * loss_valid
+                + self.w_hole * loss_hole
+                + self.w_perceptual * loss_perc
+                + self.w_style * loss_style
+                + self.w_tv * loss_tv
+                + self.w_gradient * loss_grad
         )
 
         # На случай, если слагаемое осталось скаляром (пустой список фич) —
@@ -176,6 +207,7 @@ class InpaintingLoss(nn.Module):
             "perceptual": _val(loss_perc),
             "style": _val(loss_style),
             "tv": _val(loss_tv),
+            "gradient": _val(loss_grad),
             "total": _val(total),
         }
         return total, parts
